@@ -29,7 +29,31 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:text="Gemini API key (free at aistudio.google.com/apikey)"
+            android:text="On-device AI model (works offline, no API key)"
+            android:textStyle="bold" />
+
+        <Spinner
+            android:id="@+id/modelPicker"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <TextView
+            android:id="@+id/modelStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp" />
+
+        <Button
+            android:id="@+id/downloadModel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Download model (Wi-Fi recommended)" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="Gemini API key (optional: live info like weather/news)"
             android:textStyle="bold" />
 
         <EditText

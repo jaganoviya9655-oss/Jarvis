@@ -8,9 +8,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.ArrayAdapter
+import android.widget.AdapterView
 import android.widget.Button
 import android.widget.EditText
 import android.widget.SeekBar
+import android.widget.Spinner
+import android.view.View
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -45,6 +49,27 @@ class MainActivity : AppCompatActivity() {
         apiKey.setText(Prefs.apiKey(this))
         model.setText(Prefs.model(this))
 
+        findViewById<Spinner>(R.id.modelPicker).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, Models.ALL.map { it.title })
+            setSelection(Models.ALL.indexOf(Models.selected(this@MainActivity)))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    Prefs.setModelId(this@MainActivity, Models.ALL[pos].id)
+                    refresh()
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        findViewById<Button>(R.id.downloadModel).setOnClickListener {
+            val m = Models.selected(this)
+            if (Models.ready(this, m)) {
+                Toast.makeText(this, "Already downloaded", Toast.LENGTH_SHORT).show()
+            } else {
+                Models.download(this, m)
+                Toast.makeText(this, "Downloading ${m.bytes / 1_000_000} MB…", Toast.LENGTH_LONG).show()
+            }
+            refresh()
+        }
         findViewById<SeekBar>(R.id.sensitivity).apply {
             progress = ((Prefs.threshold(this@MainActivity) - 0.15f) * 100).toInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -112,6 +137,7 @@ class MainActivity : AppCompatActivity() {
                     append("cpu/chunk : %.0f ms %s".format(Diag.ms, if (Diag.ms > 70f) "⚠ too slow for real time" else "(budget 80)"))
                 }
             } else "Start Jarvis to see live mic/wake diagnostics."
+            findViewById<TextView>(R.id.modelStatus).text = Models.status(this@MainActivity, Models.selected(this@MainActivity))
             toggle.postDelayed(this, 300)
         }
     }

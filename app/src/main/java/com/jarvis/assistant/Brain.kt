@@ -2,6 +2,7 @@ package com.jarvis.assistant
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -11,31 +12,126 @@ import java.net.URL
 import java.text.DateFormat
 import java.util.Date
 
-/** Turns an utterance into phone actions via Gemini function calling, with an offline rule-based fallback. */
-class Brain(private val ctx: Context, private val actions: Actions) {
+/**
+ * Turns an utterance into phone actions. Order: instant rules, then the on-device LLM, then Gemini (optional, used
+ * for live facts and as a fallback).
+ */
+class Brain(private val ctx: Context, private val actions: Actions, private val local: LocalBrain) {
 
     private val history = JSONArray()
 
+    /** Set when Jarvis asked "which one?"; the next utterance answers it. */
+    private var pending: ((String) -> String)? = null
+
     fun newConversation() {
         while (history.length() > 0) history.remove(0)
+        pending = null
     }
 
+    suspend fun warmUp() = local.warmUp()
+
+    suspend fun unloadIfIdle(idleMs: Long) = local.unloadIfIdle(idleMs)
+
+    fun shutdown() = local.shutdown()
+
     suspend fun handle(utterance: String): String = withContext(Dispatchers.IO) {
-        quickRules(utterance)?.let { return@withContext it }
-        val key = Prefs.apiKey(ctx)
-        if (key.isBlank()) return@withContext "Please add your Gemini API key in the Jarvis app."
-        try {
-            gemini(utterance, key)
-        } catch (e: Exception) {
-            Log.w(TAG, "Gemini failed", e)
-            "Sorry, I couldn't reach Gemini. ${e.message?.take(120).orEmpty()}"
+        pending?.let { answer ->
+            pending = null
+            return@withContext speakable("make_call", answer(utterance))
         }
+        quickRules(utterance)?.let { return@withContext it }
+
+        if (local.available()) {
+            try {
+                local.interpret(utterance)?.let { raw -> interpretLocal(utterance, raw)?.let { return@withContext it } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.e(TAG, "On-device model failed", e)
+            }
+        }
+
+        val key = Prefs.apiKey(ctx)
+        if (key.isNotBlank()) {
+            return@withContext try {
+                gemini(utterance, key)
+            } catch (e: Exception) {
+                Log.w(TAG, "Gemini failed", e)
+                "Sorry, I couldn't reach Gemini. ${e.message?.take(120).orEmpty()}"
+            }
+        }
+        if (local.available()) "Sorry, I didn't get that."
+        else "Open the Jarvis app and download the on-device model, or add a Gemini key."
     }
 
     /** Tools whose success needs no spoken confirmation. */
     private fun speakable(tool: String, result: String): String {
         val failed = listOf("Failed", "Permission", "No ", "Unknown", "Give").any { result.startsWith(it) }
         return if (tool in SILENT_TOOLS && !failed) "" else result
+    }
+
+    /** Runs one tool; live-fact questions go to Gemini when a key exists, otherwise to a browser search. */
+    private fun exec(tool: String, args: JSONObject): String {
+        val result = if (tool == "search_and_answer") answer(args.optString("query")) else actions.execute(tool, args)
+        if (result.startsWith("Which one:") && (tool == "make_call" || tool == "send_sms")) {
+            val options = result.removePrefix("Which one:").trim().trimEnd('?').split(",").map { it.trim() }
+            pending = { reply ->
+                val best = options.maxBy { Fuzzy.score(reply, it) }
+                val chosen = if (Fuzzy.score(reply, best) >= 0.5) best else reply
+                pending = null
+                actions.execute(tool, JSONObject(args.toString()).put("contact_name", chosen))
+            }
+        }
+        return result
+    }
+
+    private fun answer(query: String): String {
+        val key = Prefs.apiKey(ctx)
+        if (key.isNotBlank()) {
+            try {
+                return searchAndAnswer(query, key)
+            } catch (e: Exception) {
+                Log.w(TAG, "Gemini search failed", e)
+            }
+        }
+        return actions.execute("web_search", JSONObject().put("query", query))
+    }
+
+    // ---------- on-device model output ----------
+
+    private fun interpretLocal(utterance: String, raw: String): String? {
+        val text = raw.replace(Regex("(?s)<think>.*?</think>"), "").trim()
+        val line = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: return null
+        val parts = line.split("|").map { it.trim() }
+        val name = TOOL_ALIASES[parts[0].lowercase().replace(' ', '_')]
+        if (name == "say") return parts.drop(1).joinToString(" ").ifBlank { null }
+        if (name != null) {
+            val args = buildArgs(name, parts.drop(1)) ?: return null
+            return speakable(name, exec(name, args))
+        }
+        // Not a tool line: small models answer in prose, or refuse live-information questions.
+        if (REFUSAL.containsMatchIn(text)) return speakable("search_and_answer", exec("search_and_answer", JSONObject().put("query", utterance)))
+        return text.replace('\n', ' ').take(400)
+    }
+
+    private fun buildArgs(tool: String, values: List<String>): JSONObject? {
+        val names = TOOL_PARAMS[tool] ?: return null
+        val o = JSONObject()
+        names.forEachIndexed { i, n ->
+            val v = values.getOrNull(i)?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+            when (n) {
+                "hour", "minute", "seconds", "level" -> o.put(n, v.filter { it.isDigit() }.toIntOrNull() ?: return null)
+                "on" -> o.put(n, v.lowercase() in setOf("true", "on", "yes", "1"))
+                else -> o.put(n, v)
+            }
+        }
+        val required = when (tool) {
+            "send_sms" -> listOf("contact_name", "message")
+            "set_alarm" -> listOf("hour")
+            "volume" -> listOf("action")
+            else -> names.take(if (names.isEmpty()) 0 else 1)
+        }
+        return if (required.all { o.has(it) }) o else null
     }
 
     // ---------- Gemini ----------
@@ -65,8 +161,7 @@ class Brain(private val ctx: Context, private val actions: Actions) {
             val call = c.getJSONObject("functionCall")
             val name = call.getString("name")
             val args = call.optJSONObject("args") ?: JSONObject()
-            val result = if (name == "search_and_answer") searchAndAnswer(args.optString("query"), key)
-            else actions.execute(name, args)
+            val result = exec(name, args)
             Log.d(TAG, "tool $name $args -> $result")
             spoken += speakable(name, result)
             results.put(
@@ -156,7 +251,23 @@ class Brain(private val ctx: Context, private val actions: Actions) {
             .replace(Regex(" please$"), "")
             .trim()
         fun run(tool: String, vararg kv: Pair<String, Any>): String =
-            speakable(tool, actions.execute(tool, JSONObject().also { o -> kv.forEach { (k, v) -> o.put(k, v) } }))
+            speakable(tool, exec(tool, JSONObject().also { o -> kv.forEach { (k, v) -> o.put(k, v) } }))
+
+        Regex("^(?:what(?:'s| is)? (?:the )?(?:time|date|day)(?: today| now)?|what time is it|(?:what(?:'s| is) )?(?:the )?(?:battery|charge)(?: level| percentage| left)?(?: is left)?|how much battery(?: is left| do i have)?)$")
+            .matchEntire(t)?.let { return run("device_info") }
+        Regex("^(?:go back to |play )?(?:the )?(?:previous|last)(?: song| track)?$").matchEntire(t)?.let {
+            return run("media_control", "action" to "previous")
+        }
+        Regex("^(?:next|skip)(?: the)?(?: this| current)?(?: song| track)?$").matchEntire(t)?.let {
+            return run("media_control", "action" to "next")
+        }
+        Regex("^mute(?: the)?(?: phone| volume| sound)?$").matchEntire(t)?.let { return run("volume", "action" to "mute") }
+        Regex("^unmute(?: the)?(?: phone| volume| sound)?$").matchEntire(t)?.let { return run("volume", "action" to "unmute") }
+        Regex("^(?:turn |switch )(on|off) (?:the )?(?:flashlight|torch|light)$|^(?:flashlight|torch) (on|off)$")
+            .matchEntire(t)?.let {
+                val state = it.groupValues[1].ifBlank { it.groupValues[2] }
+                return run("flashlight", "on" to (state == "on"))
+            }
 
         Regex("^(?:please )?(pause|stop|resume|play|next|skip|previous)(?: the)?(?: music| song| track| video)?(?: please)?$")
             .matchEntire(t)?.let {
@@ -182,6 +293,39 @@ class Brain(private val ctx: Context, private val actions: Actions) {
     companion object {
         private const val TAG = "JarvisBrain"
         private val SILENT_TOOLS = setOf("media_control", "volume", "flashlight")
+
+        private val REFUSAL = Regex("(?i)(i'm sorry|i am sorry|as an ai|real-time|i can't|i cannot|\\[)")
+
+        private val TOOL_PARAMS = mapOf(
+            "open_app" to listOf("app_name"),
+            "make_call" to listOf("contact_name"),
+            "send_sms" to listOf("contact_name", "message"),
+            "media_control" to listOf("action"),
+            "play_media" to listOf("query", "app"),
+            "navigate" to listOf("destination"),
+            "web_search" to listOf("query"),
+            "search_and_answer" to listOf("query"),
+            "set_alarm" to listOf("hour", "minute"),
+            "set_timer" to listOf("seconds"),
+            "volume" to listOf("action", "level"),
+            "flashlight" to listOf("on"),
+            "open_settings" to listOf("page"),
+            "device_info" to emptyList()
+        )
+
+        /** Small models sometimes shorten tool names; accept the common variants. */
+        private val TOOL_ALIASES: Map<String, String> = buildMap {
+            TOOL_PARAMS.keys.forEach { put(it, it) }
+            put("say", "say")
+            put("call", "make_call"); put("phone", "make_call"); put("dial", "make_call")
+            put("open", "open_app"); put("launch", "open_app")
+            put("sms", "send_sms"); put("text", "send_sms"); put("message", "send_sms")
+            put("play", "play_media"); put("media", "media_control")
+            put("search", "web_search"); put("google", "web_search")
+            put("alarm", "set_alarm"); put("timer", "set_timer")
+            put("torch", "flashlight"); put("settings", "open_settings")
+            put("battery", "device_info"); put("time", "device_info")
+        }
 
         private val TOOLS = """
         [

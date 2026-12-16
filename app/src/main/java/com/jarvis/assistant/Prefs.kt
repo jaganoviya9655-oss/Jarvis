@@ -18,4 +18,12 @@ object Prefs {
     /** Wake-word score needed to trigger; lower is more sensitive. */
     fun threshold(c: Context): Float = p(c).getFloat("threshold", 0.35f)
     fun setThreshold(c: Context, v: Float) = p(c).edit().putFloat("threshold", v).apply()
+
+    fun modelId(c: Context): String = p(c).getString("model_id", Models.SMART.id) ?: Models.SMART.id
+    fun setModelId(c: Context, id: String) = p(c).edit().putString("model_id", id).apply()
+
+    fun downloadId(c: Context): Long = p(c).getLong("download_id", -1L)
+    fun downloadModel(c: Context): String = p(c).getString("download_model", "") ?: ""
+    fun setDownload(c: Context, id: Long, model: String) =
+        p(c).edit().putLong("download_id", id).putString("download_model", model).apply()
 }

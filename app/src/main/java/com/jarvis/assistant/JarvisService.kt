@@ -38,6 +38,7 @@ class JarvisService : Service() {
         private const val CHANNEL = "jarvis_listening"
         private const val NOTIFICATION_ID = 1
         private const val SAMPLE_RATE = 16_000
+        private const val IDLE_UNLOAD_MS = 15 * 60_000L
         private const val TAG = "JarvisService"
 
         @Volatile
@@ -53,6 +54,7 @@ class JarvisService : Service() {
 
     private lateinit var speaker: Speaker
     private lateinit var overlay: Overlay
+    private lateinit var brain: Brain
     private lateinit var session: VoiceSession
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -109,10 +111,17 @@ class JarvisService : Service() {
         running = true
         speaker = Speaker(this)
         overlay = Overlay(this)
-        session = VoiceSession(this, speaker, overlay, Brain(this, Actions(this)))
+        brain = Brain(this, Actions(this), LocalBrain(this))
+        session = VoiceSession(this, speaker, overlay, brain)
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:listening").apply { acquire() }
         loop = scope.launch { wakeLoop() }
+        scope.launch {
+            while (isActive) {
+                delay(60_000)
+                brain.unloadIfIdle(IDLE_UNLOAD_MS)
+            }
+        }
     }
 
     private suspend fun wakeLoop() {
@@ -147,6 +156,7 @@ class JarvisService : Service() {
                     recorder.release()
                 }
                 if (triggered) {
+                    scope.launch { brain.warmUp() }
                     try {
                         withContext(Dispatchers.Main) { session.run() }
                     } catch (e: CancellationException) {
@@ -208,6 +218,7 @@ class JarvisService : Service() {
         scope.cancel()
         wakeLock?.takeIf { it.isHeld }?.release()
         if (::speaker.isInitialized) speaker.shutdown()
+        if (::brain.isInitialized) brain.shutdown()
         if (::overlay.isInitialized) overlay.hide()
         super.onDestroy()
     }
