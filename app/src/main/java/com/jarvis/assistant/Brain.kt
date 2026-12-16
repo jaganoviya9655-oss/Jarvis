@@ -21,56 +21,65 @@ class Brain(private val ctx: Context, private val actions: Actions) {
     }
 
     suspend fun handle(utterance: String): String = withContext(Dispatchers.IO) {
+        quickRules(utterance)?.let { return@withContext it }
         val key = Prefs.apiKey(ctx)
-        if (key.isBlank()) {
-            return@withContext fallback(utterance) ?: "Please add your Gemini API key in the Jarvis app."
-        }
+        if (key.isBlank()) return@withContext "Please add your Gemini API key in the Jarvis app."
         try {
             gemini(utterance, key)
         } catch (e: Exception) {
             Log.w(TAG, "Gemini failed", e)
-            fallback(utterance) ?: "Sorry, I couldn't reach Gemini. ${e.message?.take(120).orEmpty()}"
+            "Sorry, I couldn't reach Gemini. ${e.message?.take(120).orEmpty()}"
         }
+    }
+
+    /** Tools whose success needs no spoken confirmation. */
+    private fun speakable(tool: String, result: String): String {
+        val failed = listOf("Failed", "Permission", "No ", "Unknown", "Give").any { result.startsWith(it) }
+        return if (tool in SILENT_TOOLS && !failed) "" else result
     }
 
     // ---------- Gemini ----------
 
     private fun gemini(utterance: String, key: String): String {
         history.put(content("user", JSONArray().put(JSONObject().put("text", utterance))))
-        repeat(6) {
-            val body = JSONObject()
-                .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt()))))
-                .put("contents", history)
-                .put("tools", JSONArray().put(JSONObject().put("function_declarations", JSONArray(TOOLS))))
-            val resp = post(Prefs.model(ctx), key, body)
-            val message = resp.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")
-                ?: return "I didn't get an answer."
-            history.put(message)
-            val parts = message.optJSONArray("parts") ?: return "I didn't get an answer."
+        val body = JSONObject()
+            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt()))))
+            .put("contents", history)
+            .put("tools", JSONArray().put(JSONObject().put("function_declarations", JSONArray(TOOLS))))
+        val resp = post(Prefs.model(ctx), key, body)
+        val message = resp.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")
+            ?: return "I didn't get an answer."
+        val parts = message.optJSONArray("parts") ?: return "I didn't get an answer."
+        history.put(message)
 
-            val calls = (0 until parts.length()).map { parts.getJSONObject(it) }.filter { it.has("functionCall") }
-            if (calls.isEmpty()) {
-                return (0 until parts.length()).mapNotNull { parts.getJSONObject(it).optString("text").ifBlank { null } }
-                    .joinToString(" ").trim().ifBlank { "Done." }
-            }
-            val results = JSONArray()
-            for (c in calls) {
-                val call = c.getJSONObject("functionCall")
-                val name = call.getString("name")
-                val args = call.optJSONObject("args") ?: JSONObject()
-                val result = if (name == "search_and_answer") searchAndAnswer(args.optString("query"), key)
-                else actions.execute(name, args)
-                Log.d(TAG, "tool $name $args -> $result")
-                results.put(
-                    JSONObject().put(
-                        "functionResponse",
-                        JSONObject().put("name", name).put("response", JSONObject().put("result", result))
-                    )
-                )
-            }
-            history.put(content("user", results))
+        val calls = (0 until parts.length()).map { parts.getJSONObject(it) }.filter { it.has("functionCall") }
+        if (calls.isEmpty()) {
+            return (0 until parts.length()).mapNotNull { parts.getJSONObject(it).optString("text").ifBlank { null } }
+                .joinToString(" ").trim().ifBlank { "Done." }
         }
-        return "That took too many steps."
+
+        // Single round trip: the tool results are spoken directly instead of being sent back to Gemini.
+        val results = JSONArray()
+        val spoken = mutableListOf<String>()
+        for (c in calls) {
+            val call = c.getJSONObject("functionCall")
+            val name = call.getString("name")
+            val args = call.optJSONObject("args") ?: JSONObject()
+            val result = if (name == "search_and_answer") searchAndAnswer(args.optString("query"), key)
+            else actions.execute(name, args)
+            Log.d(TAG, "tool $name $args -> $result")
+            spoken += speakable(name, result)
+            results.put(
+                JSONObject().put(
+                    "functionResponse",
+                    JSONObject().put("name", name).put("response", JSONObject().put("result", result))
+                )
+            )
+        }
+        history.put(content("user", results))
+        val reply = spoken.filter { it.isNotBlank() }.joinToString(" ")
+        history.put(content("model", JSONArray().put(JSONObject().put("text", reply.ifBlank { "Done." }))))
+        return reply
     }
 
     private fun searchAndAnswer(query: String, key: String): String {
@@ -88,6 +97,20 @@ class Brain(private val ctx: Context, private val actions: Actions) {
     private fun content(role: String, parts: JSONArray) = JSONObject().put("role", role).put("parts", parts)
 
     private fun post(model: String, key: String, body: JSONObject): JSONObject {
+        if (!model.contains("2.5")) return send(model, key, body)
+        // Thinking is slow and pointless for voice commands; some models refuse to disable it.
+        val fast = JSONObject(body.toString()).put(
+            "generationConfig",
+            JSONObject().put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        )
+        return try {
+            send(model, key, fast)
+        } catch (e: RuntimeException) {
+            if (e.message?.startsWith("HTTP 400") == true) send(model, key, body) else throw e
+        }
+    }
+
+    private fun send(model: String, key: String, body: JSONObject): JSONObject {
         val conn = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
             .openConnection() as HttpURLConnection
         try {
@@ -125,10 +148,15 @@ class Brain(private val ctx: Context, private val actions: Actions) {
 
     // ---------- offline fallback ----------
 
-    private fun fallback(raw: String): String? {
+    /** Instant, offline handling of simple commands; anything else returns null and goes to Gemini. */
+    private fun quickRules(raw: String): String? {
         val t = raw.lowercase().trim().trimEnd('.', '!', '?')
+            .replace(Regex("^(?:(?:hey|ok|okay) )?jarvis[, ]*"), "")
+            .replace(Regex("^(?:please|can you|could you|will you|would you) "), "")
+            .replace(Regex(" please$"), "")
+            .trim()
         fun run(tool: String, vararg kv: Pair<String, Any>): String =
-            actions.execute(tool, JSONObject().also { o -> kv.forEach { (k, v) -> o.put(k, v) } })
+            speakable(tool, actions.execute(tool, JSONObject().also { o -> kv.forEach { (k, v) -> o.put(k, v) } }))
 
         Regex("^(?:please )?(pause|stop|resume|play|next|skip|previous)(?: the)?(?: music| song| track| video)?(?: please)?$")
             .matchEntire(t)?.let {
@@ -153,6 +181,7 @@ class Brain(private val ctx: Context, private val actions: Actions) {
 
     companion object {
         private const val TAG = "JarvisBrain"
+        private val SILENT_TOOLS = setOf("media_control", "volume", "flashlight")
 
         private val TOOLS = """
         [

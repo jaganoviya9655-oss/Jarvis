@@ -32,7 +32,7 @@ class WakeWordDetector(context: Context) : AutoCloseable {
     private var chunks = 0
 
     init {
-        val opts = OrtSession.SessionOptions().apply { setIntraOpNumThreads(1) }
+        val opts = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) }
         fun load(name: String) = env.createSession(context.assets.open(name).readBytes(), opts)
         mel = load("melspectrogram.onnx")
         embed = load("embedding_model.onnx")

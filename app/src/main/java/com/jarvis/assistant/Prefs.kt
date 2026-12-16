@@ -14,4 +14,8 @@ object Prefs {
     fun save(c: Context, key: String, model: String) {
         p(c).edit().putString("api_key", key.trim()).putString("model", model.trim()).apply()
     }
+
+    /** Wake-word score needed to trigger; lower is more sensitive. */
+    fun threshold(c: Context): Float = p(c).getFloat("threshold", 0.35f)
+    fun setThreshold(c: Context, v: Float) = p(c).edit().putFloat("threshold", v).apply()
 }

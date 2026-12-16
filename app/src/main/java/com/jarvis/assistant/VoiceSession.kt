@@ -43,6 +43,7 @@ class VoiceSession(
             while (heard != null && turns++ < 4) {
                 overlay.show("“$heard”\nThinking…")
                 val reply = brain.handle(heard)
+                if (reply.isBlank()) break
                 overlay.show(reply)
                 speaker.speak(reply)
                 if (!reply.trimEnd().endsWith("?")) break
@@ -99,13 +100,15 @@ class VoiceSession(
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
         )
     }
 
     private suspend fun beep() {
         val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
-        tone.startTone(ToneGenerator.TONE_PROP_ACK, 150)
-        delay(250)
+        tone.startTone(ToneGenerator.TONE_PROP_ACK, 120)
+        delay(150)
         tone.release()
     }
 }

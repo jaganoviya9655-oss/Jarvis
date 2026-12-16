@@ -89,7 +89,7 @@ class Actions(private val ctx: Context) {
         val app = findApp(name) ?: return "I couldn't find an app called $name."
         val intent = pm.getLaunchIntentForPackage(app.pkg) ?: return "Can't launch ${app.label}."
         start(intent)
-        return "Opened ${app.label}."
+        return "Opening ${app.label}."
     }
 
     // ---------- contacts, calls, sms ----------
@@ -138,8 +138,8 @@ class Actions(private val ctx: Context) {
         if (!has(Manifest.permission.READ_CONTACTS)) return null to "Contacts permission is not granted."
         return when (val r = findContact(name)) {
             is Lookup.Found -> r.c.number to r.c.name
-            is Lookup.Ambiguous -> null to "Multiple contacts match: ${r.names.joinToString(", ")}. Ask which one."
-            Lookup.None -> null to "No contact matching $name."
+            is Lookup.Ambiguous -> null to "Which one: ${r.names.joinToString(", ")}?"
+            Lookup.None -> null to "I couldn't find $name in your contacts."
         }
     }
 
@@ -155,7 +155,7 @@ class Actions(private val ctx: Context) {
         val (num, label) = resolveNumber(name, number)
         if (num == null) return label
         start(Intent(Intent.ACTION_SENDTO, Uri.fromParts("smsto", num, null)).putExtra("sms_body", message))
-        return "Opened message to $label with your text. Tap send to deliver it."
+        return "Opening a message to $label. Tap send."
     }
 
     // ---------- media ----------

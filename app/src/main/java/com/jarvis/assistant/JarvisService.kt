@@ -37,7 +37,6 @@ class JarvisService : Service() {
         const val ACTION_STOP = "com.jarvis.assistant.STOP"
         private const val CHANNEL = "jarvis_listening"
         private const val NOTIFICATION_ID = 1
-        private const val THRESHOLD = 0.5f
         private const val SAMPLE_RATE = 16_000
         private const val TAG = "JarvisService"
 
@@ -129,15 +128,18 @@ class JarvisService : Service() {
                 try {
                     recorder.startRecording()
                     val buf = ShortArray(WakeWordDetector.CHUNK)
+                    val scaled = ShortArray(WakeWordDetector.CHUNK)
                     while (scope.isActive && !triggered) {
                         if (!readChunk(recorder, buf)) break
                         if (manualTrigger) {
                             manualTrigger = false
                             triggered = true
                         } else {
-                            val score = detector.process(buf)
+                            val t0 = System.nanoTime()
+                            val score = detector.process(autoGain(buf, scaled))
+                            Diag.update(buf, score, (System.nanoTime() - t0) / 1e6f)
                             if (score > 0.3f) Log.d(TAG, "wake score $score")
-                            triggered = score >= THRESHOLD
+                            triggered = score >= Prefs.threshold(this)
                         }
                     }
                 } finally {
@@ -160,6 +162,19 @@ class JarvisService : Service() {
         } finally {
             detector.close()
         }
+    }
+
+    private var peakRms = 0f
+
+    /** Boosts quiet microphones (up to 6x) so soft or distant speech reaches the model at a normal level. */
+    private fun autoGain(src: ShortArray, dst: ShortArray): ShortArray {
+        var sum = 0.0
+        for (s in src) sum += s.toDouble() * s
+        val rms = Math.sqrt(sum / src.size).toFloat()
+        peakRms = maxOf(rms, peakRms * 0.995f)
+        val gain = (2500f / maxOf(peakRms, 300f)).coerceIn(1f, 6f)
+        for (i in src.indices) dst[i] = (src[i] * gain).toInt().coerceIn(-32768, 32767).toShort()
+        return dst
     }
 
     private fun createRecorder(): AudioRecord? {

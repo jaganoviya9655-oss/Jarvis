@@ -87,5 +87,26 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="Talk now (test without wake word)" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="Wake word sensitivity (left = more sensitive)"
+            android:textStyle="bold" />
+
+        <SeekBar
+            android:id="@+id/sensitivity"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:max="70" />
+
+        <TextView
+            android:id="@+id/diag"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:fontFamily="monospace"
+            android:textSize="13sp" />
     </LinearLayout>
 </ScrollView>

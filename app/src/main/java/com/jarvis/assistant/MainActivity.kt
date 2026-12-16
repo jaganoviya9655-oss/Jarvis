@@ -10,6 +10,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Button
 import android.widget.EditText
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -44,6 +45,16 @@ class MainActivity : AppCompatActivity() {
         apiKey.setText(Prefs.apiKey(this))
         model.setText(Prefs.model(this))
 
+        findViewById<SeekBar>(R.id.sensitivity).apply {
+            progress = ((Prefs.threshold(this@MainActivity) - 0.15f) * 100).toInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) Prefs.setThreshold(this@MainActivity, 0.15f + p / 100f)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
         findViewById<Button>(R.id.save).setOnClickListener {
             Prefs.save(this, apiKey.text.toString(), model.text.toString())
             Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
@@ -82,6 +93,27 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refresh()
+        ticker.run()
+    }
+
+    override fun onPause() {
+        toggle.removeCallbacks(ticker)
+        super.onPause()
+    }
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            val diag = findViewById<TextView>(R.id.diag)
+            diag.text = if (JarvisService.running) {
+                buildString {
+                    appendLine("mic level : %5.0f %s".format(Diag.rms, if (Diag.chunks > 12 && Diag.rms < 1f) "⚠ mic silent/blocked" else ""))
+                    appendLine("wake score: %.2f   peak(8s): %.2f".format(Diag.score, Diag.peak))
+                    appendLine("trigger at: %.2f".format(Prefs.threshold(this@MainActivity)))
+                    append("cpu/chunk : %.0f ms %s".format(Diag.ms, if (Diag.ms > 70f) "⚠ too slow for real time" else "(budget 80)"))
+                }
+            } else "Start Jarvis to see live mic/wake diagnostics."
+            toggle.postDelayed(this, 300)
+        }
     }
 
     private fun hasPermissions() = permissions.all {
