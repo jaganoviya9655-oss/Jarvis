@@ -31,3 +31,4 @@ jobs:
         with:
           name: jarvis-apk
           path: '**/build/outputs/apk/debug/*.apk'
+
